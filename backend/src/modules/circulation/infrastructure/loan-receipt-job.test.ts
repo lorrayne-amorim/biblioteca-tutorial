@@ -140,3 +140,72 @@ test("sem remetente configurado, nada é enviado nem marcado", async () => {
   await loanReceiptJob(null).handle({ loanId: loan.id });
   expect(await receiptSentAt(loan.id)).toBeNull();
 });
+
+/*
+ * Passo 07: para discutir
+ *
+ * 1. Marcar antes ou depois.
+ * Aqui a marca vem depois do envio. Se o processo morrer entre os dois, a coluna
+ * continua nula e a mensagem, sem XACK, volta: o leitor recebe o comprovante
+ * repetido. Na ordem inversa, a coluna já estaria preenchida, a nova entrega
+ * acharia "já enviado", e o leitor não receberia nenhum. Para um comprovante,
+ * nenhum é pior: o repetido só incomoda, e o que falta deixa o leitor sem o prazo
+ * de devolução. Com uma cobrança no cartão a resposta muda, porque cobrar duas
+ * vezes causa prejuízo. Só inverter a ordem também não basta: o certo seria gravar
+ * a intenção antes, mandar ao provedor uma chave de idempotência (o id do
+ * empréstimo, por exemplo) e consultar o provedor quando o resultado for incerto.
+ *
+ * 2. O outbox.
+ * Se a aplicação cair entre o COMMIT e o XADD, o empréstimo existe, mas a tarefa
+ * não: nenhum worker fica sabendo, e o comprovante não sai sozinho. A coluna nula
+ * ajuda a achar esses empréstimos, mas não prova o motivo: também está nula em quem
+ * ainda espera na fila, foi para a fila de mortas ou é anterior à atividade. A
+ * varredura rodaria de tempos em tempos, buscaria os empréstimos com a coluna nula
+ * registrados há mais de alguns minutos e publicaria { loanId } de novo. Republicar
+ * o que já saiu não manda outro e-mail, por causa do "já enviado", mas uma
+ * republicação simultânea à entrega original ainda pode duplicar (pergunta 3).
+ * Os empréstimos antigos precisam ficar de fora, senão todos receberiam um
+ * comprovante atrasado: com uma data de corte ou marcando-os na migração. Como
+ * data_emprestimo só tem o dia, uma coluna com o instante do registro ajudaria. O
+ * outbox evita a dúvida: a tarefa é gravada na mesma transação do empréstimo.
+ *
+ * 3. Dois workers, a mesma mensagem.
+ * O XCLAIM impede que dois workers assumam a mesma pendente ao mesmo tempo, mas não
+ * sabe se o primeiro ainda trabalha nela. Na minha implementação, o SELECT de
+ * comprovante_enviado_em só barra quem chega depois da marca: se os dois lerem nulo,
+ * saem dois e-mails. Se o provedor demorasse mais de 10 s, nada impediria isso. O
+ * que reduz o risco é o adaptador desistir em 5 s, abaixo dos 10 s da fila: o
+ * primeiro worker termina antes de a mensagem poder ir para outro. Não é garantia:
+ * o worker lê até 10 mensagens por vez e as executa em sequência, então as do fim
+ * do lote podem passar de 10 s esperando, e um envio que estourou os 5 s pode ter
+ * sido aceito pelo provedor. O UPDATE ... WHERE comprovante_enviado_em IS NULL
+ * RETURNING id antes do envio resolveria a corrida, porque só um worker recebe a
+ * linha. O custo é ter de desfazer a marca quando o envio falha: se o processo
+ * morrer antes disso, o comprovante se perde; e, se outro worker vir a marca nesse
+ * intervalo, ele confirma a mensagem como "já enviado", e a nova tentativa some.
+ * Uma reserva com prazo, numa coluna separada da de enviado, evitaria a perda.
+ *
+ * 4. A fila de mortas.
+ * Com o Mailpit de volta, eu leria as mensagens com XRANGE, publicaria cada campo
+ * "dados" de novo no stream original com XADD e só depois apagaria a cópia da fila
+ * de mortas com XDEL. É seguro porque a mensagem só tem o id, o worker lê o estado
+ * atual, e quem já recebeu cai no "já enviado". A exceção é o timeout: se o provedor
+ * aceitou o e-mail e a resposta não chegou, o reprocessamento manda um repetido.
+ * Já {"loanId":"7"} não faz sentido reprocessar como está: o id é texto, e ela vai
+ * falhar sempre. É preciso corrigir quem a publicou e, conferido o empréstimo,
+ * publicar { "loanId": 7 }. Quem opera o sistema deveria saber, por um alerta
+ * automático quando o XLEN de ...:mortas crescer ou o lag continuar alto, e não por
+ * alguém lembrar de olhar o log.
+ *
+ * 5. O e-mail é dado pessoal.
+ * O endereço sai da tabela leitores, passa pela memória do worker (ou do app, sem
+ * fila) e pela requisição ao provedor. Fica guardado no Postgres e nos backups dele;
+ * no Mailpit, até o contêiner parar; e, num provedor de verdade, no histórico de
+ * envios e na caixa do leitor. A fila e o seu volume guardam só o id. A fila de
+ * mortas guarda também o texto do erro, e ali mora um risco: o adaptador inclui a
+ * resposta do provedor, que poderia citar o endereço, e esse texto vai ainda para o
+ * log do worker. A mensagem só com o id evita cópias do dado pessoal no stream, no
+ * volume filadata e nos backups dele: excluir ou corrigir o leitor no Postgres não
+ * deixa o endereço antigo numa mensagem, e quem só lê a fila não descobre quem é o
+ * leitor nem o contato dele.
+ */
